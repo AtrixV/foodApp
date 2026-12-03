@@ -244,6 +244,7 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
         long? entryId = stateService.GetSelectedEntry(userId);
         bool updated = entryId.HasValue && await diaryService.UpdateAmountAsync(userId, entryId.Value, updatedAmount);
         stateService.SetState(userId, UserState.None);
+        await bot.DeleteMessage(message.Chat.Id, message.MessageId);
         var diaryMessage = stateService.GetDiaryMessage(userId);
         if (updated && diaryMessage is not null)
           await SendDiaryAsync(diaryMessage.Value.ChatId, userId, diaryMessage.Value.MessageId);
@@ -445,10 +446,10 @@ async Task StartProfileSetupAsync(long chatId, long userId)
 async Task StartProductSearchAsync(long chatId, long userId)
 {
   stateService.SetState(userId, UserState.None);
-  await bot.SendMessage(chatId, "Поиск работает через inline mode. Нажмите кнопку, затем введите название продукта.",
+  await bot.SendMessage(chatId, "Нажмите кнопку, чтобы открыть поиск продуктов.",
     replyMarkup: new InlineKeyboardMarkup(new[]
     {
-      new[] { InlineKeyboardButton.WithSwitchInlineQueryCurrentChat("") }
+      new[] { InlineKeyboardButton.WithSwitchInlineQueryCurrentChat("Открыть поиск", "") }
     }));
 }
 
@@ -513,10 +514,11 @@ async Task SendDiaryAsync(long chatId, long userId, int? editMessageId = null)
   };
   lines.Add(targets is null
     ? "Ориентир КБЖУ не рассчитан: заполните рост, вес, дату рождения, пол, активность и цель в профиле."
-    : $"Съедено / ориентир: К {FormatTargetProgress(report.Calories, targets.Calories)} ккал · " +
-      $"Б {FormatTargetProgress(report.Proteins, targets.ProteinGrams)} г · " +
-      $"Ж {FormatTargetProgress(report.Fats, targets.FatGrams)} г · " +
-      $"У {FormatTargetProgress(report.Carbohydrates, targets.CarbohydrateGrams)} г");
+    : $"Съедено / ориентир: \n" +
+      $"\t · Каллории {FormatTargetProgress(report.Calories, targets.Calories)} ккал\n" +
+      $"\t · Белки {FormatTargetProgress(report.Proteins, targets.ProteinGrams)} г\n" +
+      $"\t · Жиры {FormatTargetProgress(report.Fats, targets.FatGrams)} г\n" +
+      $"\t · Углеводы {FormatTargetProgress(report.Carbohydrates, targets.CarbohydrateGrams)} г");
 
   foreach (var meal in report.Meals)
   {
