@@ -113,6 +113,12 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
   long userId = message.From.Id;
   string text = message.Text.Trim();
 
+  if (text == "Отменить" && stateService.GetState(userId) == UserState.WaitingForDiaryEntryAmount)
+  {
+    await RestoreDiaryMessageAsync(userId);
+    return;
+  }
+
   if (text is "/start" or "Отменить")
   {
     stateService.RemoveState(userId);
@@ -224,7 +230,8 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
         stateService.SetDiaryDate(userId, diaryDate);
         stateService.SetShowMicronutrients(userId, false);
         stateService.SetState(userId, UserState.None);
-        await SendDiaryAsync(message.Chat.Id, userId);
+        var diaryMessage = stateService.GetDiaryMessage(userId);
+        await SendDiaryAsync(message.Chat.Id, userId, diaryMessage?.MessageId);
       }
       else
       {
@@ -237,14 +244,33 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
         long? entryId = stateService.GetSelectedEntry(userId);
         bool updated = entryId.HasValue && await diaryService.UpdateAmountAsync(userId, entryId.Value, updatedAmount);
         stateService.SetState(userId, UserState.None);
-        await bot.SendMessage(message.Chat.Id,
-          updated ? "Количество обновлено." : "Запись не найдена или уже удалена.",
-          replyMarkup: mainMenu);
-        await SendDiaryAsync(message.Chat.Id, userId);
+        var diaryMessage = stateService.GetDiaryMessage(userId);
+        if (updated && diaryMessage is not null)
+          await SendDiaryAsync(diaryMessage.Value.ChatId, userId, diaryMessage.Value.MessageId);
+        else if (diaryMessage is not null)
+        {
+          await bot.EditMessageText(
+            diaryMessage.Value.ChatId,
+            diaryMessage.Value.MessageId,
+            "Запись не найдена или уже удалена.",
+            replyMarkup: new InlineKeyboardMarkup(new[]
+            {
+              new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+            }));
+        }
       }
       else
       {
-        await bot.SendMessage(message.Chat.Id, "Введите массу больше 0 и не больше 100000 г.", replyMarkup: cancelKeyboard);
+        var diaryMessage = stateService.GetDiaryMessage(userId);
+        if (diaryMessage is not null)
+          await bot.EditMessageText(
+            diaryMessage.Value.ChatId,
+            diaryMessage.Value.MessageId,
+            "Введите массу больше 0 и не больше 100000 г.",
+            replyMarkup: new InlineKeyboardMarkup(new[]
+            {
+              new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+            }));
       }
       break;
   }
@@ -424,7 +450,6 @@ async Task StartProductSearchAsync(long chatId, long userId)
     {
       new[] { InlineKeyboardButton.WithSwitchInlineQueryCurrentChat("") }
     }));
-  await bot.SendMessage(chatId, "Для выхода нажмите «Отменить».", replyMarkup: cancelKeyboard);
 }
 
 async Task HandleInlineQueryAsync(InlineQuery inlineQuery)
@@ -475,7 +500,7 @@ async Task AddSelectedProductToDiaryAsync(long chatId, long userId, string mealT
   await SendDiaryAsync(chatId, userId);
 }
 
-async Task SendDiaryAsync(long chatId, long userId)
+async Task SendDiaryAsync(long chatId, long userId, int? editMessageId = null)
 {
   DateOnly date = stateService.GetDiaryDate(userId);
   DailyReport report = await diaryService.GetDailyReportAsync(userId, date);
@@ -574,7 +599,8 @@ async Task SendDiaryAsync(long chatId, long userId)
   }
 
   var keyboard = BuildDiaryKeyboard(userId, report.Products);
-  await SendLongMessageAsync(chatId, string.Join('\n', lines), keyboard);
+  var diaryMessage = await SendLongMessageAsync(chatId, string.Join('\n', lines), keyboard, editMessageId);
+  stateService.SetDiaryMessage(userId, chatId, diaryMessage.MessageId, diaryMessage.Text);
 }
 
 InlineKeyboardMarkup BuildDiaryKeyboard(long userId, IReadOnlyList<MealProduct> products)
@@ -591,27 +617,89 @@ InlineKeyboardMarkup BuildDiaryKeyboard(long userId, IReadOnlyList<MealProduct> 
     },
     new[]
     {
-      InlineKeyboardButton.WithCallbackData("Добавить продукт", "diary:add"),
+      InlineKeyboardButton.WithSwitchInlineQueryCurrentChat("Добавить продукт", ""),
       InlineKeyboardButton.WithCallbackData(detailLabel, detailAction)
     }
   };
 
-  foreach (var product in products.Take(45))
-  {
-    rows.Add(new[]
-    {
-      InlineKeyboardButton.WithCallbackData($"Изменить {product.EntryId}", $"entry:edit:{product.EntryId}"),
-      InlineKeyboardButton.WithCallbackData($"Удалить {product.EntryId}", $"entry:delete:{product.EntryId}")
-    });
-  }
-
-  if (products.Count > 45)
-    rows.Add(new[] { InlineKeyboardButton.WithCallbackData("Обновить дневник", "diary:refresh") });
+  if (products.Count > 0)
+    rows.Add(new[] { InlineKeyboardButton.WithCallbackData("Изменить / удалить", "entry:manage") });
 
   return new InlineKeyboardMarkup(rows);
 }
 
-async Task SendLongMessageAsync(long chatId, string text, InlineKeyboardMarkup keyboard)
+InlineKeyboardMarkup BuildMealSelectionKeyboard(DailyReport report)
+{
+  var rows = report.Meals
+    .Where(meal => meal.Products.Count > 0)
+    .Select(meal => new[]
+    {
+      InlineKeyboardButton.WithCallbackData(meal.DisplayName, $"entry:meal:{meal.MealType}")
+    })
+    .ToList();
+  rows.Add(new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") });
+  return new InlineKeyboardMarkup(rows);
+}
+
+static InlineKeyboardMarkup BuildEntrySelectionKeyboard(IReadOnlyList<MealProduct> products)
+{
+  var rows = products
+    .Take(45)
+    .Select(product => new[]
+    {
+      InlineKeyboardButton.WithCallbackData(
+        $"{product.Name} · {product.AmountGrams:0.##} г",
+        $"entry:choose:{product.EntryId}")
+    })
+    .ToList();
+  rows.Add(new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") });
+  return new InlineKeyboardMarkup(rows);
+}
+
+static InlineKeyboardMarkup BuildEntryActionsKeyboard(long entryId) => new(new[]
+{
+  new[]
+  {
+    InlineKeyboardButton.WithCallbackData("Изменить", $"entry:edit:{entryId}"),
+    InlineKeyboardButton.WithCallbackData("Удалить", $"entry:delete:{entryId}")
+  },
+  new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+});
+
+async Task EditDiaryActionMessageAsync(
+  Message message,
+  string text,
+  InlineKeyboardMarkup keyboard)
+{
+  await bot.EditMessageText(message.Chat.Id, message.MessageId, text, replyMarkup: keyboard);
+}
+
+async Task RestoreDiaryMessageAsync(long userId, Message? fallbackMessage = null)
+{
+  stateService.SetState(userId, UserState.None);
+  var savedDiary = stateService.GetDiaryMessage(userId);
+  if (savedDiary is null)
+  {
+    if (fallbackMessage is null)
+      return;
+
+    await SendDiaryAsync(fallbackMessage.Chat.Id, userId, fallbackMessage.MessageId);
+    return;
+  }
+
+  var report = await diaryService.GetDailyReportAsync(userId, stateService.GetDiaryDate(userId));
+  await bot.EditMessageText(
+    savedDiary.Value.ChatId,
+    savedDiary.Value.MessageId,
+    savedDiary.Value.Text,
+    replyMarkup: BuildDiaryKeyboard(userId, report.Products));
+}
+
+async Task<(int MessageId, string Text)> SendLongMessageAsync(
+  long chatId,
+  string text,
+  InlineKeyboardMarkup keyboard,
+  int? editMessageId = null)
 {
   const int maxLength = 3800;
   var lines = text.Split('\n');
@@ -631,10 +719,21 @@ async Task SendLongMessageAsync(long chatId, string text, InlineKeyboardMarkup k
   if (current.Length > 0)
     chunks.Add(current);
 
+  if (chunks.Count == 0)
+    chunks.Add("Дневник пуст.");
+
   for (int i = 0; i < chunks.Count - 1; i++)
     await bot.SendMessage(chatId, chunks[i]);
 
-  await bot.SendMessage(chatId, chunks.Count == 0 ? "Дневник пуст." : chunks[^1], replyMarkup: keyboard);
+  string finalText = chunks[^1];
+  if (editMessageId is int messageId)
+  {
+    await bot.EditMessageText(chatId, messageId, finalText, replyMarkup: keyboard);
+    return (messageId, finalText);
+  }
+
+  var sent = await bot.SendMessage(chatId, finalText, replyMarkup: keyboard);
+  return (sent.MessageId, finalText);
 }
 
 static string FormatTotal(
@@ -803,13 +902,97 @@ async Task HandleUpdateAsync(Update update)
     stateService.SetSelectedProduct(userId, productId);
     stateService.SetState(userId, UserState.WaitingForProductAmount);
     await bot.SendMessage(userId,
-      $"Вы выбрали «{product.Name}». Введите количество в граммах или нажмите «Отменить».",
+      $"Вы выбрали «{product.Name}». Введите количество в граммах.",
       replyMarkup: cancelKeyboard);
     return;
   }
 
   if (query.Message is null)
     return;
+
+  if (data == "entry:manage")
+  {
+    stateService.SetState(userId, UserState.None);
+    stateService.SetDiaryMessage(userId, chatId, query.Message.MessageId, query.Message.Text ?? "Дневник");
+    var report = await diaryService.GetDailyReportAsync(userId, stateService.GetDiaryDate(userId));
+    await EditDiaryActionMessageAsync(
+      query.Message,
+      "Выберите приём пищи:",
+      BuildMealSelectionKeyboard(report));
+    return;
+  }
+
+  if (data == "entry:cancel")
+  {
+    await RestoreDiaryMessageAsync(userId, query.Message);
+    return;
+  }
+
+  if (data.StartsWith("entry:meal:", StringComparison.Ordinal))
+  {
+    string mealType = data["entry:meal:".Length..];
+    var report = await diaryService.GetDailyReportAsync(userId, stateService.GetDiaryDate(userId));
+    var meal = report.Meals.FirstOrDefault(candidate => candidate.MealType == mealType);
+    if (meal is null)
+      return;
+
+    await EditDiaryActionMessageAsync(
+      query.Message,
+      $"Выберите продукт — {meal.DisplayName}:",
+      BuildEntrySelectionKeyboard(meal.Products));
+    return;
+  }
+
+  if (data.StartsWith("entry:choose:", StringComparison.Ordinal) &&
+      long.TryParse(data["entry:choose:".Length..], out long chosenEntryId))
+  {
+    var report = await diaryService.GetDailyReportAsync(userId, stateService.GetDiaryDate(userId));
+    var selectedEntry = report.Products.FirstOrDefault(product => product.EntryId == chosenEntryId);
+    if (selectedEntry is null)
+      return;
+
+    stateService.SetSelectedEntry(userId, chosenEntryId);
+    await EditDiaryActionMessageAsync(
+      query.Message,
+      $"Выбрано: {selectedEntry.Name} · {selectedEntry.AmountGrams:0.##} г",
+      BuildEntryActionsKeyboard(chosenEntryId));
+    return;
+  }
+
+  if (data.StartsWith("entry:edit:", StringComparison.Ordinal) &&
+      long.TryParse(data["entry:edit:".Length..], out long editEntryId))
+  {
+    stateService.SetSelectedEntry(userId, editEntryId);
+    stateService.SetDiaryMessage(userId, chatId, query.Message.MessageId,
+      stateService.GetDiaryMessage(userId)?.Text ?? query.Message.Text ?? "Дневник");
+    stateService.SetState(userId, UserState.WaitingForDiaryEntryAmount);
+    await EditDiaryActionMessageAsync(
+      query.Message,
+      "Введите новое количество в граммах:",
+      new InlineKeyboardMarkup(new[]
+      {
+        new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+      }));
+    return;
+  }
+
+  if (data.StartsWith("entry:delete:", StringComparison.Ordinal) &&
+      long.TryParse(data["entry:delete:".Length..], out long deleteEntryId))
+  {
+    bool deleted = await diaryService.DeleteEntryAsync(userId, deleteEntryId);
+    stateService.SetState(userId, UserState.None);
+    if (deleted)
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
+    else
+      await EditDiaryActionMessageAsync(
+        query.Message,
+        "Запись не найдена или уже удалена.",
+        new InlineKeyboardMarkup(new[]
+        {
+          new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+        }));
+    return;
+  }
 
   if (data == "profile:edit")
   {
@@ -982,11 +1165,11 @@ async Task HandleUpdateAsync(Update update)
       break;
     case "diary:previous":
       stateService.SetDiaryDate(userId, stateService.GetDiaryDate(userId).AddDays(-1));
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     case "diary:next":
       stateService.SetDiaryDate(userId, stateService.GetDiaryDate(userId).AddDays(1));
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     case "diary:date":
       stateService.SetState(userId, UserState.WaitingForDiaryDate);
@@ -995,31 +1178,16 @@ async Task HandleUpdateAsync(Update update)
       break;
     case "diary:detail":
       stateService.SetShowMicronutrients(userId, true);
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     case "diary:overview":
       stateService.SetShowMicronutrients(userId, false);
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     case "diary:refresh":
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     default:
-      if (data.StartsWith("entry:edit:", StringComparison.Ordinal) &&
-          long.TryParse(data["entry:edit:".Length..], out long entryId))
-      {
-        stateService.SetSelectedEntry(userId, entryId);
-        stateService.SetState(userId, UserState.WaitingForDiaryEntryAmount);
-        await bot.SendMessage(chatId, "Введите новое количество в граммах или нажмите «Отменить».",
-          replyMarkup: cancelKeyboard);
-      }
-      else if (data.StartsWith("entry:delete:", StringComparison.Ordinal) &&
-               long.TryParse(data["entry:delete:".Length..], out entryId))
-      {
-        bool deleted = await diaryService.DeleteEntryAsync(userId, entryId);
-        await bot.SendMessage(chatId, deleted ? "Запись удалена." : "Запись не найдена или уже удалена.");
-        await SendDiaryAsync(chatId, userId);
-      }
       break;
   }
 }

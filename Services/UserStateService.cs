@@ -8,6 +8,9 @@ class UserStateService
     public long? SelectedEntryId { get; set; }
     public DateOnly DiaryDate { get; set; } = DateOnly.FromDateTime(DateTime.Today);
     public bool ShowMicronutrients { get; set; }
+    public long? DiaryChatId { get; set; }
+    public int? DiaryMessageId { get; set; }
+    public string? DiaryMessageText { get; set; }
   }
 
   private readonly Dictionary<long, UserInteraction> _interactions = new();
@@ -60,6 +63,25 @@ class UserStateService
 
   public bool GetShowMicronutrients(long userId) =>
     _interactions.TryGetValue(userId, out var interaction) && interaction.ShowMicronutrients;
+
+  public void SetDiaryMessage(long userId, long chatId, int messageId, string text)
+  {
+    var interaction = GetInteraction(userId);
+    interaction.DiaryChatId = chatId;
+    interaction.DiaryMessageId = messageId;
+    interaction.DiaryMessageText = text;
+  }
+
+  public (long ChatId, int MessageId, string Text)? GetDiaryMessage(long userId)
+  {
+    if (!_interactions.TryGetValue(userId, out var interaction) ||
+        interaction.DiaryChatId is not long chatId ||
+        interaction.DiaryMessageId is not int messageId ||
+        interaction.DiaryMessageText is not string text)
+      return null;
+
+    return (chatId, messageId, text);
+  }
 
   public void RemoveState(long userId)
   {

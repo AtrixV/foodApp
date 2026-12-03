@@ -152,8 +152,11 @@ public sealed class DiaryService
           (dn.age_min IS NOT NULL OR dn.age_max IS NOT NULL) DESC
         LIMIT 1
       ) norm ON TRUE
-      WHERE intake.amount IS NOT NULL OR n.id IN (34, 37, 44, 83, 147)
-      ORDER BY n.name
+      WHERE intake.amount IS NOT NULL OR norm.amount IS NOT NULL OR n.id IN (34, 83, 147)
+      ORDER BY array_position(
+        ARRAY[11, 12, 13, 14, 15, 18, 22, 23, 24, 25, 26, 27, 29, 56, 57, 62, 68, 74, 84, 85, 86,
+          31, 32, 33, 34, 35, 36, 38, 39, 42, 43, 44, 45, 46, 47, 50, 52, 53, 55, 58, 83, 147, 148, 178, 212, 213]::INTEGER[],
+        n.id)
       """);
     command.Parameters.AddWithValue(userId);
     command.Parameters.Add(new NpgsqlParameter<DateOnly> { TypedValue = date });
