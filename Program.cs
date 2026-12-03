@@ -29,41 +29,6 @@ await using var dataSource = NpgsqlDataSource.Create(connectionString);
 var database = new DatabaseService(dataSource);
 await database.InitializeAsync();
 
-if (args.Length > 0)
-{
-  string dataDirectory = args.Length > 1 ? args[1] : Path.Combine(Environment.CurrentDirectory, "Data");
-  var importService = new ReferenceDataImportService(dataSource);
-
-  switch (args[0])
-  {
-    case "--import-reference-data":
-      await importService.ImportCatalogAsync(Path.Combine(dataDirectory, "foods_full.json"));
-      await importService.ImportNutrientsAsync(Path.Combine(dataDirectory, "NewNutrients.csv"));
-      await importService.ImportNutrientNormsAsync(Path.Combine(dataDirectory, "NutrientDailyNorms.csv"));
-      return;
-    case "--import-nutrient-norms":
-      await importService.ImportNutrientNormsAsync(Path.Combine(dataDirectory, "NutrientDailyNorms.csv"));
-      return;
-    case "--import-nutrient-reference":
-      await importService.ImportNutrientsAsync(Path.Combine(dataDirectory, "NewNutrients.csv"));
-      await importService.ImportNutrientNormsAsync(Path.Combine(dataDirectory, "NutrientDailyNorms.csv"));
-      return;
-    case "--sync-food-nutrients":
-      using (var httpClient = new HttpClient())
-      {
-        var nutrientImport = new ProductNutrientImportService(dataSource, httpClient);
-        await nutrientImport.SyncAsync(args.Skip(1).Contains("--retry-all", StringComparer.Ordinal));
-      }
-      return;
-    case "--check-data":
-      await new DatabaseAuditService(dataSource).RunAsync();
-      return;
-    default:
-      throw new ArgumentException(
-        "Usage: ConsoleApp1 [--import-reference-data [data-directory] | --import-nutrient-reference [data-directory] | --import-nutrient-norms [data-directory] | --sync-food-nutrients [--retry-all] | --check-data]");
-  }
-}
-
 string? botToken = Environment.GetEnvironmentVariable("TELEGRAM_BOT_TOKEN");
 if (string.IsNullOrWhiteSpace(botToken))
   throw new InvalidOperationException("Set TELEGRAM_BOT_TOKEN before starting the bot.");
@@ -453,6 +418,34 @@ async Task StartProductSearchAsync(long chatId, long userId)
     }));
 }
 
+string BuildProductSummary(Product product) =>
+  $"Продукт: {product.Name}\n" +
+  $"На 100 г: К {product.Calories?.ToString("0.#", CultureInfo.InvariantCulture) ?? "?"} ккал" +
+  $" · Б {product.Proteins?.ToString("0.#", CultureInfo.InvariantCulture) ?? "?"} г" +
+  $" · Ж {product.Fats?.ToString("0.#", CultureInfo.InvariantCulture) ?? "?"} г" +
+  $" · У {product.Carbohydrates?.ToString("0.#", CultureInfo.InvariantCulture) ?? "?"} г";
+
+InlineKeyboardMarkup BuildProductKeyboard(long productId) =>
+  new(new[]
+  {
+    new[]
+    {
+      InlineKeyboardButton.WithCallbackData("Добавить в дневник", $"product:{productId}"),
+      InlineKeyboardButton.WithCallbackData("Подробнее", $"product:details:{productId}")
+    }
+  });
+
+string BuildProductDetailsText(Product product, IReadOnlyList<ProductNutrient> nutrients)
+{
+  string details = nutrients.Count == 0
+    ? "Данные о микроэлементах для этого продукта пока не загружены."
+    : string.Join('\n', nutrients.Select(nutrient =>
+      $"{nutrient.Name}: {nutrient.AmountPer100Grams.ToString("0.####", CultureInfo.InvariantCulture)}" +
+      (string.IsNullOrWhiteSpace(nutrient.Unit) ? "" : $" {nutrient.Unit}")));
+
+  return $"{BuildProductSummary(product)}\n\nСостав на 100 г:\n{details}";
+}
+
 async Task HandleInlineQueryAsync(InlineQuery inlineQuery)
 {
   IReadOnlyList<Product> products = inlineQuery.Query.Trim().Length < 2
@@ -468,13 +461,10 @@ async Task HandleInlineQueryAsync(InlineQuery inlineQuery)
     return new InlineQueryResultArticle(
       product.ProductId.ToString(CultureInfo.InvariantCulture),
       product.Name,
-      new InputTextMessageContent($"Продукт: {product.Name}\n{description}"))
+      new InputTextMessageContent(BuildProductSummary(product)))
     {
       Description = description,
-      ReplyMarkup = new InlineKeyboardMarkup(new[]
-      {
-        new[] { InlineKeyboardButton.WithCallbackData("Добавить в дневник", $"product:{product.ProductId}") }
-      })
+      ReplyMarkup = BuildProductKeyboard(product.ProductId)
     };
   }).ToArray();
 
@@ -889,6 +879,51 @@ async Task HandleUpdateAsync(Update update)
   long userId = query.From.Id;
   long chatId = query.Message?.Chat.Id ?? userId;
   string data = query.Data ?? "";
+
+  if (data.StartsWith("product:details:", StringComparison.Ordinal) &&
+      long.TryParse(data["product:details:".Length..], out long detailsProductId))
+  {
+    var product = await productService.GetByIdAsync(detailsProductId);
+    if (product is null)
+      return;
+
+    IReadOnlyList<ProductNutrient> nutrients = await productService.GetNutrientsAsync(detailsProductId);
+    string detailsText = BuildProductDetailsText(product, nutrients);
+    var detailsKeyboard = new InlineKeyboardMarkup(new[]
+    {
+      new[]
+      {
+        InlineKeyboardButton.WithCallbackData("Добавить в дневник", $"product:{product.ProductId}"),
+        InlineKeyboardButton.WithCallbackData("Назад", $"product:back:{product.ProductId}")
+      }
+    });
+
+    if (query.Message is { } detailsMessage)
+      await bot.EditMessageText(detailsMessage.Chat.Id, detailsMessage.MessageId, detailsText,
+        replyMarkup: detailsKeyboard);
+    else if (!string.IsNullOrEmpty(query.InlineMessageId))
+      await bot.EditMessageText(query.InlineMessageId, detailsText, replyMarkup: detailsKeyboard);
+
+    return;
+  }
+
+  if (data.StartsWith("product:back:", StringComparison.Ordinal) &&
+      long.TryParse(data["product:back:".Length..], out long backProductId))
+  {
+    var product = await productService.GetByIdAsync(backProductId);
+    if (product is null)
+      return;
+
+    string summary = BuildProductSummary(product);
+    var summaryKeyboard = BuildProductKeyboard(product.ProductId);
+    if (query.Message is { } summaryMessage)
+      await bot.EditMessageText(summaryMessage.Chat.Id, summaryMessage.MessageId, summary,
+        replyMarkup: summaryKeyboard);
+    else if (!string.IsNullOrEmpty(query.InlineMessageId))
+      await bot.EditMessageText(query.InlineMessageId, summary, replyMarkup: summaryKeyboard);
+
+    return;
+  }
 
   if (data.StartsWith("product:", StringComparison.Ordinal) &&
       long.TryParse(data["product:".Length..], out long productId))

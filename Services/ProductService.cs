@@ -64,4 +64,30 @@ public sealed class ProductService
       reader.IsDBNull(4) ? null : reader.GetDecimal(4),
       reader.IsDBNull(5) ? null : reader.GetDecimal(5));
   }
+
+  public async Task<IReadOnlyList<ProductNutrient>> GetNutrientsAsync(long productId)
+  {
+    await using var command = _dataSource.CreateCommand(
+      """
+      SELECT n.name, n.unit, pn.amount_per_100g
+      FROM product_nutrients pn
+      JOIN nutrients n ON n.id = pn.nutrient_id
+      WHERE pn.product_id = $1
+        AND pn.nutrient_id NOT IN (11, 13, 14, 15)
+      ORDER BY n.id
+      """);
+    command.Parameters.AddWithValue(productId);
+
+    var nutrients = new List<ProductNutrient>();
+    await using var reader = await command.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+      nutrients.Add(new ProductNutrient(
+        reader.GetString(0),
+        reader.IsDBNull(1) ? null : reader.GetString(1),
+        reader.GetDecimal(2)));
+    }
+
+    return nutrients;
+  }
 }
