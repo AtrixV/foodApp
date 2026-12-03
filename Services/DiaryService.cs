@@ -129,15 +129,22 @@ public sealed class DiaryService
     await using var command = _dataSource.CreateCommand(
       """
       SELECT n.id, n.name, n.unit,
-        SUM(pn.amount_per_100g * de.amount_grams / 100),
-        norm.amount
-      FROM diary_entries de
-      JOIN product_nutrients pn ON pn.product_id = de.product_id
-      JOIN nutrients n ON n.id = pn.nutrient_id
+        intake.amount,
+        norm.amount,
+        norm.source,
+        norm.reference_type,
+        norm.unit_basis
+      FROM nutrients n
       LEFT JOIN LATERAL (
-        SELECT dn.amount
+        SELECT SUM(pn.amount_per_100g * de.amount_grams / 100) AS amount
+        FROM diary_entries de
+        JOIN product_nutrients pn ON pn.product_id = de.product_id
+        WHERE de.user_id = $1 AND de.entry_date = $2 AND pn.nutrient_id = n.id
+      ) intake ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT dn.amount, dn.source, dn.reference_type, dn.unit_basis
         FROM nutrient_daily_norms dn
-        WHERE dn.nutrient_id = pn.nutrient_id
+        WHERE dn.nutrient_id = n.id
           AND (dn.gender IS NULL OR dn.gender = $4)
           AND (dn.age_min IS NULL OR ($3::INTEGER IS NOT NULL AND $3 >= dn.age_min))
           AND (dn.age_max IS NULL OR ($3::INTEGER IS NOT NULL AND $3 <= dn.age_max))
@@ -145,8 +152,7 @@ public sealed class DiaryService
           (dn.age_min IS NOT NULL OR dn.age_max IS NOT NULL) DESC
         LIMIT 1
       ) norm ON TRUE
-      WHERE de.user_id = $1 AND de.entry_date = $2
-      GROUP BY n.id, n.name, n.unit, norm.amount
+      WHERE intake.amount IS NOT NULL OR n.id IN (34, 37, 44, 83, 147)
       ORDER BY n.name
       """);
     command.Parameters.AddWithValue(userId);
@@ -163,8 +169,11 @@ public sealed class DiaryService
         NutrientId = reader.GetInt32(0),
         Name = reader.GetString(1),
         Unit = reader.IsDBNull(2) ? null : reader.GetString(2),
-        Amount = reader.GetDecimal(3),
-        DailyNorm = reader.IsDBNull(4) ? null : reader.GetDecimal(4)
+        Amount = reader.IsDBNull(3) ? null : reader.GetDecimal(3),
+        DailyNorm = reader.IsDBNull(4) ? null : reader.GetDecimal(4),
+        NormSource = reader.IsDBNull(5) ? null : reader.GetString(5),
+        NormReferenceType = reader.IsDBNull(6) ? null : reader.GetString(6),
+        NormUnitBasis = reader.IsDBNull(7) ? null : reader.GetString(7)
       });
     }
 

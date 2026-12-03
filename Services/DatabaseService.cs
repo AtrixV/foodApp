@@ -22,6 +22,8 @@ public sealed class DatabaseService
 
       ALTER TABLE users ALTER COLUMN id TYPE BIGINT USING id::BIGINT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS gender TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS activity_level TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS weight_goal TEXT;
 
       CREATE TABLE IF NOT EXISTS products (
         external_id BIGINT PRIMARY KEY,
@@ -77,10 +79,20 @@ public sealed class DatabaseService
         age_min INTEGER,
         age_max INTEGER,
         amount NUMERIC NOT NULL CHECK (amount > 0),
+        reference_type TEXT NOT NULL DEFAULT '',
+        unit_basis TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT '',
         CHECK (age_min IS NULL OR age_min >= 0),
         CHECK (age_max IS NULL OR age_max >= 0),
         CHECK (age_min IS NULL OR age_max IS NULL OR age_min <= age_max)
       );
+
+      ALTER TABLE nutrient_daily_norms
+        ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
+      ALTER TABLE nutrient_daily_norms
+        ADD COLUMN IF NOT EXISTS reference_type TEXT NOT NULL DEFAULT '';
+      ALTER TABLE nutrient_daily_norms
+        ADD COLUMN IF NOT EXISTS unit_basis TEXT NOT NULL DEFAULT '';
 
       CREATE INDEX IF NOT EXISTS ix_nutrient_daily_norms_lookup
         ON nutrient_daily_norms (nutrient_id, gender, age_min, age_max);

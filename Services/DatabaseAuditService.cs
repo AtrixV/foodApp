@@ -19,6 +19,7 @@ public sealed class DatabaseAuditService
     [
       ("Products", "SELECT COUNT(*) FROM products"),
       ("Nutrient definitions", "SELECT COUNT(*) FROM nutrients"),
+      ("Age/sex nutrient reference norms", "SELECT COUNT(*) FROM nutrient_daily_norms"),
       ("Product nutrient values", "SELECT COUNT(*) FROM product_nutrients"),
       ("Users", "SELECT COUNT(*) FROM users"),
       ("Diary entries", "SELECT COUNT(*) FROM diary_entries")

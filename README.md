@@ -20,7 +20,7 @@ dotnet run -- --import-reference-data
 dotnet run -- --import-reference-data /path/to/Data
 ```
 
-This imports `foods_full.json` and `NewNutrients.csv` using upserts, so rerunning the command does not create duplicates. The product ID from the source JSON is retained as `products.external_id`.
+This imports `foods_full.json`, `NewNutrients.csv`, and `NutrientDailyNorms.csv`. The nutrient CSV is authoritative: IDs absent from it and their product values and daily norms are removed in the same transaction. The product ID from the source JSON is retained as `products.external_id`.
 
 ## Synchronize product nutrients
 
@@ -51,6 +51,24 @@ Enable inline mode for the bot via @BotFather before using product search. Searc
 
 The bot supports product search, adding diary entries to one of five meals, changing or deleting an entry, date navigation, daily KБЖУ, and a detailed nutrient view. Nutrient data is read from PostgreSQL; displaying a diary does not call the external API. Prompts that wait for user input show an «Отменить» keyboard button.
 
-Profile gender is optional. `nutrient_daily_norms` is created but intentionally not prefilled: the repository contains no documented source for daily allowances. Detailed reports show nutrient amounts and display a percentage only when a matching norm has been added to that table.
+The profile collects gender, activity level, and weight goal in addition to height, weight, and birth date. Daily energy is estimated using the DRI Estimated Energy Requirement equations for ages 3 and older, with separate physical-activity coefficients by sex and age group. Adults can select maintenance, weight loss, or weight gain; weight goals for users under 19 are limited to maintenance. Protein, fat, and carbohydrate targets are estimated as 15%, 30%, and 55% of energy, respectively. The diary shows consumed amounts against these targets and the profile shows the calculated targets.
 
-To load a norm after selecting a documented source, insert it into `nutrient_daily_norms` with `nutrient_id`, `amount`, and the applicable `gender`, `age_min`, and `age_max` (use `NULL` for an unrestricted category). Gender values are `male` and `female`. The corresponding `nutrient_id` is the ID from `NewNutrients.csv`; the amount must use the unit shown there.
+These are approximate informational targets, not medical advice. They are not intended for pregnancy or breastfeeding; personalized targets are unavailable for users under 3, or when height, weight, birth date, sex, activity, or goal is missing. Adult weight-loss/gain goals adjust estimated energy by 300 kcal/day.
+
+The nutrient reference catalog is limited to the IDs in `Data/NewNutrients.csv`; importing it removes other nutrient definitions and their product values. Age-/sex-based reference values are loaded from `Data/NutrientDailyNorms.csv`, which requires the columns `nutrient_id,gender,age_min,age_max,amount,reference_type,unit_basis`; an optional `source` column is also accepted. Profile-calculated targets for calories, protein, fat, carbohydrates, and monounsaturated fat override catalog values in reports. The monounsaturated-fat target is estimated as 10% of profile EER, converted to grams at 9 kcal/g. The detailed diary shows intake, percent, daily reference amount, and unit in a compact format. Missing intake is shown as missing rather than zero. Saturated fat (83), monounsaturated fat (147), and sulfur (37) remain visible even if the food data has no value for them.
+
+Some listed values are estimates or proxies rather than exact recommendations for the corresponding aggregate field: folates (ID 26, DFE conversion basis is not confirmed by the food API), beta-carotene (74), total PUFA (148), and total omega-3/omega-6 (212/213). Water (12) reference values include drinks, while the diary currently records water from foods only. Profile-based targets also include saturated/trans-fat upper limits (83/178), not goals. Sulfur (37) uses approximate values based on the estimates supplied in the project request; the 4–6 and 7–10 year amounts are interpolated midpoints, not official recommendations. The cobalt (44) reference values use the international values supplied in the project request for ages 1 and older; they are informational, and pregnancy/lactation adjustments are not modeled. No generally accepted daily intake target is established for silicon (34), vanadium (42), or cholesterol (55).
+
+Reload/update the norm data together with the reference data:
+
+```sh
+dotnet run -- --import-reference-data
+```
+
+Update the nutrient allowlist and its norms without reimporting the product catalog:
+
+```sh
+dotnet run -- --import-nutrient-reference
+```
+
+`--import-nutrient-reference` updates the allowed nutrient definitions, removes values for IDs no longer present, and reloads the full norm dataset. `--import-nutrient-norms` loads only the age-/sex-based norms from the CSV.
