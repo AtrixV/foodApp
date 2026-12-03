@@ -35,6 +35,11 @@ public sealed class ProductNutrientImportService
 
   public async Task SyncAsync(bool retryAll = false)
   {
+    HashSet<int> allowedNutrientIds = await GetAllowedNutrientIdsAsync();
+    if (allowedNutrientIds.Count == 0)
+      throw new InvalidOperationException("No nutrient definitions are loaded; import the nutrient reference before syncing.");
+
+    Console.WriteLine($"Nutrient IDs to retain: {string.Join(", ", allowedNutrientIds.Order())}.");
     var productIds = await GetProductIdsAsync(retryAll);
     Console.WriteLine($"Products to synchronize: {productIds.Count}.");
 
@@ -43,7 +48,7 @@ public sealed class ProductNutrientImportService
       long[] batch = productIds.Skip(offset).Take(BatchSize).ToArray();
       try
       {
-        var responses = await FetchWithRateLimitRetryAsync(batch);
+        var responses = await FetchWithRateLimitRetryAsync(batch, allowedNutrientIds);
         for (int index = 0; index < batch.Length; index++)
         {
           long productId = batch[index];
@@ -71,7 +76,7 @@ public sealed class ProductNutrientImportService
           {
             try
             {
-              var response = await FetchWithRateLimitRetryAsync([productId]);
+              var response = await FetchWithRateLimitRetryAsync([productId], allowedNutrientIds);
               if (response.TryGetValue(productId, out var nutrients))
                 await SaveOrLogFailureAsync(productId, nutrients);
               else
@@ -123,13 +128,15 @@ public sealed class ProductNutrientImportService
     }
   }
 
-  private async Task<Dictionary<long, Dictionary<int, decimal>>> FetchWithRateLimitRetryAsync(long[] productIds)
+  private async Task<Dictionary<long, Dictionary<int, decimal>>> FetchWithRateLimitRetryAsync(
+    long[] productIds,
+    IReadOnlySet<int> allowedNutrientIds)
   {
     for (int attempt = 0; ; attempt++)
     {
       try
       {
-        return await FetchAsync(productIds);
+        return await FetchAsync(productIds, allowedNutrientIds);
       }
       catch (RateLimitException exception) when (attempt < MaximumRateLimitRetries)
       {
@@ -142,6 +149,16 @@ public sealed class ProductNutrientImportService
         await Task.Delay(delay);
       }
     }
+  }
+
+  private async Task<HashSet<int>> GetAllowedNutrientIdsAsync()
+  {
+    await using var command = _dataSource.CreateCommand("SELECT id FROM nutrients ORDER BY id");
+    var ids = new HashSet<int>();
+    await using var reader = await command.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+      ids.Add(reader.GetInt32(0));
+    return ids;
   }
 
   private async Task<List<long>> GetProductIdsAsync(bool retryAll)
@@ -163,7 +180,9 @@ public sealed class ProductNutrientImportService
     return ids;
   }
 
-  private async Task<Dictionary<long, Dictionary<int, decimal>>> FetchAsync(long[] productIds)
+  private async Task<Dictionary<long, Dictionary<int, decimal>>> FetchAsync(
+    long[] productIds,
+    IReadOnlySet<int> allowedNutrientIds)
   {
     using var response = await SendWithRetryAsync(productIds);
     string json = await response.Content.ReadAsStringAsync();
@@ -223,6 +242,9 @@ public sealed class ProductNutrientImportService
           Console.Error.WriteLine($"Product {productId} returned an invalid nutrient id '{nutrient.Name}'.");
           continue;
         }
+
+        if (!allowedNutrientIds.Contains(nutrientId))
+          continue;
 
         decimal amount = 0;
         bool hasAmount = nutrient.Value.ValueKind == JsonValueKind.Number &&

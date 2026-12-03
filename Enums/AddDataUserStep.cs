@@ -4,5 +4,7 @@ public enum AddDataUserStep
   AddHeight,
   AddWeight,
   AddBirthDate,
-  AddGender
+  AddGender,
+  AddActivityLevel,
+  AddWeightGoal
 }

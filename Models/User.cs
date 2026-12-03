@@ -6,6 +6,8 @@ public sealed class User
   public decimal? Weight { get; }
   public DateOnly? BirthDate { get; }
   public string? Gender { get; }
+  public string? ActivityLevel { get; }
+  public string? WeightGoal { get; }
 
   public decimal? BMI
   {
@@ -35,12 +37,21 @@ public sealed class User
     }
   }
 
-  public User(long id, int? height = null, decimal? weight = null, DateOnly? birthDate = null, string? gender = null)
+  public User(
+    long id,
+    int? height = null,
+    decimal? weight = null,
+    DateOnly? birthDate = null,
+    string? gender = null,
+    string? activityLevel = null,
+    string? weightGoal = null)
   {
     Id = id;
     Height = height;
     Weight = weight;
     BirthDate = birthDate;
     Gender = gender;
+    ActivityLevel = activityLevel;
+    WeightGoal = weightGoal;
   }
 }

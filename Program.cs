@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using Npgsql;
 using Telegram.Bot;
 using Telegram.Bot.Polling;
@@ -39,6 +39,14 @@ if (args.Length > 0)
     case "--import-reference-data":
       await importService.ImportCatalogAsync(Path.Combine(dataDirectory, "foods_full.json"));
       await importService.ImportNutrientsAsync(Path.Combine(dataDirectory, "NewNutrients.csv"));
+      await importService.ImportNutrientNormsAsync(Path.Combine(dataDirectory, "NutrientDailyNorms.csv"));
+      return;
+    case "--import-nutrient-norms":
+      await importService.ImportNutrientNormsAsync(Path.Combine(dataDirectory, "NutrientDailyNorms.csv"));
+      return;
+    case "--import-nutrient-reference":
+      await importService.ImportNutrientsAsync(Path.Combine(dataDirectory, "NewNutrients.csv"));
+      await importService.ImportNutrientNormsAsync(Path.Combine(dataDirectory, "NutrientDailyNorms.csv"));
       return;
     case "--sync-food-nutrients":
       using (var httpClient = new HttpClient())
@@ -52,7 +60,7 @@ if (args.Length > 0)
       return;
     default:
       throw new ArgumentException(
-        "Usage: ConsoleApp1 [--import-reference-data [data-directory] | --sync-food-nutrients [--retry-all] | --check-data]");
+        "Usage: ConsoleApp1 [--import-reference-data [data-directory] | --import-nutrient-reference [data-directory] | --import-nutrient-norms [data-directory] | --sync-food-nutrients [--retry-all] | --check-data]");
   }
 }
 
@@ -105,6 +113,12 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
   long userId = message.From.Id;
   string text = message.Text.Trim();
 
+  if (text == "Отменить" && stateService.GetState(userId) == UserState.WaitingForDiaryEntryAmount)
+  {
+    await RestoreDiaryMessageAsync(userId);
+    return;
+  }
+
   if (text is "/start" or "Отменить")
   {
     stateService.RemoveState(userId);
@@ -147,7 +161,8 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
           height is >= 50 and <= 300)
       {
         var user = await userService.GetUserAsync(userId);
-        await userService.SaveProfileAsync(new User(user.Id, height, user.Weight, user.BirthDate, user.Gender));
+        await userService.SaveProfileAsync(new User(
+          user.Id, height, user.Weight, user.BirthDate, user.Gender, user.ActivityLevel, user.WeightGoal));
         stateService.RemoveState(userId);
         await bot.SendMessage(message.Chat.Id, "Рост обновлён.", replyMarkup: mainMenu);
       }
@@ -160,7 +175,8 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
       if (TryParseDecimal(text, out decimal weight) && weight is > 0 and <= 500)
       {
         var user = await userService.GetUserAsync(userId);
-        await userService.SaveProfileAsync(new User(user.Id, user.Height, weight, user.BirthDate, user.Gender));
+        await userService.SaveProfileAsync(new User(
+          user.Id, user.Height, weight, user.BirthDate, user.Gender, user.ActivityLevel, user.WeightGoal));
         stateService.RemoveState(userId);
         await bot.SendMessage(message.Chat.Id, "Вес обновлён.", replyMarkup: mainMenu);
       }
@@ -173,7 +189,8 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
       if (TryParseBirthDate(text, out DateOnly birthDate))
       {
         var user = await userService.GetUserAsync(userId);
-        await userService.SaveProfileAsync(new User(user.Id, user.Height, user.Weight, birthDate, user.Gender));
+        await userService.SaveProfileAsync(new User(
+          user.Id, user.Height, user.Weight, birthDate, user.Gender, user.ActivityLevel, user.WeightGoal));
         stateService.RemoveState(userId);
         await bot.SendMessage(message.Chat.Id, "Дата рождения обновлена.", replyMarkup: mainMenu);
       }
@@ -213,7 +230,8 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
         stateService.SetDiaryDate(userId, diaryDate);
         stateService.SetShowMicronutrients(userId, false);
         stateService.SetState(userId, UserState.None);
-        await SendDiaryAsync(message.Chat.Id, userId);
+        var diaryMessage = stateService.GetDiaryMessage(userId);
+        await SendDiaryAsync(message.Chat.Id, userId, diaryMessage?.MessageId);
       }
       else
       {
@@ -226,14 +244,34 @@ async Task HandleMessageAsync(Message message, UpdateType updateType)
         long? entryId = stateService.GetSelectedEntry(userId);
         bool updated = entryId.HasValue && await diaryService.UpdateAmountAsync(userId, entryId.Value, updatedAmount);
         stateService.SetState(userId, UserState.None);
-        await bot.SendMessage(message.Chat.Id,
-          updated ? "Количество обновлено." : "Запись не найдена или уже удалена.",
-          replyMarkup: mainMenu);
-        await SendDiaryAsync(message.Chat.Id, userId);
+        await bot.DeleteMessage(message.Chat.Id, message.MessageId);
+        var diaryMessage = stateService.GetDiaryMessage(userId);
+        if (updated && diaryMessage is not null)
+          await SendDiaryAsync(diaryMessage.Value.ChatId, userId, diaryMessage.Value.MessageId);
+        else if (diaryMessage is not null)
+        {
+          await bot.EditMessageText(
+            diaryMessage.Value.ChatId,
+            diaryMessage.Value.MessageId,
+            "Запись не найдена или уже удалена.",
+            replyMarkup: new InlineKeyboardMarkup(new[]
+            {
+              new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+            }));
+        }
       }
       else
       {
-        await bot.SendMessage(message.Chat.Id, "Введите массу больше 0 и не больше 100000 г.", replyMarkup: cancelKeyboard);
+        var diaryMessage = stateService.GetDiaryMessage(userId);
+        if (diaryMessage is not null)
+          await bot.EditMessageText(
+            diaryMessage.Value.ChatId,
+            diaryMessage.Value.MessageId,
+            "Введите массу больше 0 и не больше 100000 г.",
+            replyMarkup: new InlineKeyboardMarkup(new[]
+            {
+              new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+            }));
       }
       break;
   }
@@ -278,6 +316,18 @@ async Task HandleProfileInputAsync(long chatId, long userId, string text)
         await bot.SendMessage(chatId, "Введите дату в формате дд.ММ.гггг, например 10.06.2006.", replyMarkup: cancelKeyboard);
       }
       break;
+    case AddDataUserStep.AddGender:
+      string? gender = ParseGender(text);
+      if (gender is null && text != "Не указывать")
+      {
+        await bot.SendMessage(chatId, "Выберите мужской, женский или «Не указывать».",
+          replyMarkup: GenderReplyKeyboard());
+        break;
+      }
+
+      addDataService.AddGender(userId, gender);
+      await ContinueProfileSetupAsync(chatId, userId);
+      break;
   }
 }
 
@@ -305,10 +355,43 @@ async Task ContinueProfileSetupAsync(long chatId, long userId)
     return;
   }
 
-  await userService.SaveProfileAsync(new User(userId, data.Height, data.Weight, data.BirthDate, data.Gender));
+  if (!data.GenderSelected)
+  {
+    addDataService.SetStep(userId, AddDataUserStep.AddGender);
+    await bot.SendMessage(chatId, "Выберите пол для расчёта нормы или «Не указывать».",
+      replyMarkup: GenderReplyKeyboard());
+    return;
+  }
+
+  if (data.ActivityLevel is null)
+  {
+    addDataService.SetStep(userId, AddDataUserStep.AddActivityLevel);
+    await bot.SendMessage(chatId, "Выберите уровень физической активности:",
+      replyMarkup: ActivityKeyboard());
+    return;
+  }
+
+  if (data.WeightGoal is null)
+  {
+    addDataService.SetStep(userId, AddDataUserStep.AddWeightGoal);
+    int? age = new User(userId, data.Height, data.Weight, data.BirthDate, data.Gender).Age;
+    await bot.SendMessage(chatId, age <= 18
+      ? "Для пользователей до 19 лет рассчитывается только поддержание роста и развития."
+      : "Выберите цель для расчёта калорий:",
+      replyMarkup: WeightGoalKeyboard(age));
+    return;
+  }
+
+  var profile = new User(
+    userId, data.Height, data.Weight, data.BirthDate, data.Gender, data.ActivityLevel, data.WeightGoal);
+  await userService.SaveProfileAsync(profile);
   addDataService.RemoveRecord(userId);
   stateService.RemoveState(userId);
-  await bot.SendMessage(chatId, "Данные профиля сохранены.", replyMarkup: mainMenu);
+  NutritionTargets? targets = NutritionNormCalculator.Calculate(profile);
+  string confirmation = targets is null
+    ? "Данные профиля сохранены. Для расчёта нормы нужны рост, вес, дата рождения, пол и активность."
+    : $"Данные профиля сохранены. Ориентир КБЖУ: К {targets.Calories:0} ккал · Б {targets.ProteinGrams:0} г · Ж {targets.FatGrams:0} г · У {targets.CarbohydrateGrams:0} г в день.";
+  await bot.SendMessage(chatId, confirmation, replyMarkup: mainMenu);
 }
 
 async Task SaveGenderFromTextAsync(long chatId, long userId, string text)
@@ -321,7 +404,8 @@ async Task SaveGenderFromTextAsync(long chatId, long userId, string text)
   }
 
   var user = await userService.GetUserAsync(userId);
-  await userService.SaveProfileAsync(new User(user.Id, user.Height, user.Weight, user.BirthDate, gender));
+  await userService.SaveProfileAsync(new User(
+    user.Id, user.Height, user.Weight, user.BirthDate, gender, user.ActivityLevel, user.WeightGoal));
   stateService.SetState(userId, UserState.None);
   await bot.SendMessage(chatId, "Пол обновлён.", replyMarkup: mainMenu);
 }
@@ -335,7 +419,13 @@ async Task SendProfileAsync(long chatId, long userId)
     $"\nДата рождения: {user.BirthDate?.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture) ?? "не указана"}" +
     $"\nВозраст: {user.Age?.ToString(CultureInfo.InvariantCulture) ?? "не рассчитан"}" +
     $"\nПол: {GenderName(user.Gender)}" +
+    $"\nАктивность: {ActivityName(user.ActivityLevel)}" +
+    $"\nЦель: {WeightGoalName(user.WeightGoal)}" +
     $"\nИМТ: {user.BMI?.ToString("0.00", CultureInfo.CurrentCulture) ?? "не рассчитан"}";
+  NutritionTargets? targets = NutritionNormCalculator.Calculate(user);
+  text += targets is null
+    ? "\nОриентир КБЖУ: заполните рост, вес, дату рождения, пол, активность и цель."
+    : $"\nОриентир КБЖУ в день: К {targets.Calories:0} ккал · Б {targets.ProteinGrams:0} г · Ж {targets.FatGrams:0} г · У {targets.CarbohydrateGrams:0} г";
 
   await bot.SendMessage(chatId, text, replyMarkup: new InlineKeyboardMarkup(new[]
   {
@@ -346,12 +436,8 @@ async Task SendProfileAsync(long chatId, long userId)
 async Task StartProfileSetupAsync(long chatId, long userId)
 {
   var user = await userService.GetUserAsync(userId);
-  addDataService.CreateRecord(userId);
-  var profileData = addDataService.GetDataUser(userId);
-  profileData.Height = user.Height;
-  profileData.Weight = user.Weight;
-  profileData.BirthDate = user.BirthDate;
-  profileData.Gender = user.Gender;
+  addDataService.CreateRecord(
+    userId, user.Height, user.Weight, user.BirthDate, user.Gender, user.ActivityLevel, user.WeightGoal);
 
   stateService.SetState(userId, UserState.WaitingForAddData);
   await ContinueProfileSetupAsync(chatId, userId);
@@ -360,12 +446,11 @@ async Task StartProfileSetupAsync(long chatId, long userId)
 async Task StartProductSearchAsync(long chatId, long userId)
 {
   stateService.SetState(userId, UserState.None);
-  await bot.SendMessage(chatId, "Поиск работает через inline mode. Нажмите кнопку, затем введите название продукта.",
+  await bot.SendMessage(chatId, "Нажмите кнопку, чтобы открыть поиск продуктов.",
     replyMarkup: new InlineKeyboardMarkup(new[]
     {
-      new[] { InlineKeyboardButton.WithSwitchInlineQueryCurrentChat("") }
+      new[] { InlineKeyboardButton.WithSwitchInlineQueryCurrentChat("Открыть поиск", "") }
     }));
-  await bot.SendMessage(chatId, "Для выхода нажмите «Отменить».", replyMarkup: cancelKeyboard);
 }
 
 async Task HandleInlineQueryAsync(InlineQuery inlineQuery)
@@ -416,15 +501,24 @@ async Task AddSelectedProductToDiaryAsync(long chatId, long userId, string mealT
   await SendDiaryAsync(chatId, userId);
 }
 
-async Task SendDiaryAsync(long chatId, long userId)
+async Task SendDiaryAsync(long chatId, long userId, int? editMessageId = null)
 {
   DateOnly date = stateService.GetDiaryDate(userId);
   DailyReport report = await diaryService.GetDailyReportAsync(userId, date);
+  var user = await userService.GetUserAsync(userId);
+  NutritionTargets? targets = NutritionNormCalculator.Calculate(user);
   var lines = new List<string>
   {
     $"Дневник за {date:dd.MM.yyyy}",
     $"Итого: К {FormatTotal(report.Calories, report.Products, product => product.Calories)} ккал · Б {FormatTotal(report.Proteins, report.Products, product => product.Proteins)} г · Ж {FormatTotal(report.Fats, report.Products, product => product.Fats)} г · У {FormatTotal(report.Carbohydrates, report.Products, product => product.Carbohydrates)} г"
   };
+  lines.Add(targets is null
+    ? "Ориентир КБЖУ не рассчитан: заполните рост, вес, дату рождения, пол, активность и цель в профиле."
+    : $"Съедено / ориентир: \n" +
+      $"\t · Каллории {FormatTargetProgress(report.Calories, targets.Calories)} ккал\n" +
+      $"\t · Белки {FormatTargetProgress(report.Proteins, targets.ProteinGrams)} г\n" +
+      $"\t · Жиры {FormatTargetProgress(report.Fats, targets.FatGrams)} г\n" +
+      $"\t · Углеводы {FormatTargetProgress(report.Carbohydrates, targets.CarbohydrateGrams)} г");
 
   foreach (var meal in report.Meals)
   {
@@ -449,22 +543,66 @@ async Task SendDiaryAsync(long chatId, long userId)
 
   if (stateService.GetShowMicronutrients(userId))
   {
-    var user = await userService.GetUserAsync(userId);
     var nutrients = await diaryService.GetDetailedNutritionAsync(userId, date, user.Age, user.Gender);
+    if (targets is not null)
+    {
+      var calculatedTargets = new Dictionary<int, decimal>
+      {
+        [11] = targets.Calories,
+        [13] = targets.ProteinGrams,
+        [14] = targets.FatGrams,
+        [15] = targets.CarbohydrateGrams,
+        [147] = targets.MonounsaturatedFatGrams,
+        [83] = targets.SaturatedFatLimitGrams,
+        [178] = targets.TransFatLimitGrams
+      };
+      if (user.Age >= 18)
+      {
+        calculatedTargets[22] = targets.ThiaminMilligrams;
+        calculatedTargets[84] = targets.NiacinMgNe;
+      }
+
+      foreach (var nutrient in nutrients.Where(nutrient => calculatedTargets.ContainsKey(nutrient.NutrientId)))
+      {
+        nutrient.DailyNorm = calculatedTargets[nutrient.NutrientId];
+        nutrient.NormSource = nutrient.NutrientId is 83 or 178
+          ? "ВОЗ; расчёт по EER"
+          : nutrient.NutrientId is 22 or 84
+            ? "EFSA; энергия × коэффициент"
+          : "расчёт по профилю";
+        bool isFatLimit = nutrient.NutrientId is 83 or 178;
+        nutrient.NormReferenceType = isFatLimit
+          ? "верхний предел"
+          : nutrient.NutrientId is 11 or 22 or 84 ? "EER" : "ориентир";
+        nutrient.NormUnitBasis = nutrient.NutrientId switch
+        {
+          178 => "WHO <1% энергии, г/день",
+          22 => "0.1 mg/MJ; mg/day",
+          84 => "1.6 mg NE/MJ; mg NE/day",
+          _ => "КБЖУ"
+        };
+      }
+    }
+
     lines.Add("");
-    lines.Add("Подробно по нутриентам:");
+    lines.Add("Статистика нутриентов:");
     if (nutrients.Count == 0)
       lines.Add("Для продуктов этого дня данные нутриентов отсутствуют.");
     else
       lines.AddRange(nutrients.Select(nutrient =>
-        $"• {nutrient.Name}: {nutrient.Amount.ToString("0.##", CultureInfo.CurrentCulture)} {nutrient.Unit ?? ""}".TrimEnd() +
-        (nutrient.PercentOfNorm.HasValue
-          ? $" ({nutrient.PercentOfNorm.Value.ToString("0.#", CultureInfo.CurrentCulture)}% нормы)"
-          : " (норма не задана)")));
+        $"• {nutrient.Name}:\n\t\t\t\t\t\t" +
+        $"{(nutrient.Amount.HasValue ? $"{nutrient.Amount.Value.ToString("0.##", CultureInfo.CurrentCulture)} {nutrient.Unit}".TrimEnd() : "нет данных")}" +
+        (nutrient.PercentOfNorm is decimal percent && nutrient.DailyNorm is decimal dailyNorm
+          ? $" ({percent.ToString("0.#", CultureInfo.CurrentCulture)}% " +
+            $"{dailyNorm.ToString("0.##", CultureInfo.CurrentCulture)} {nutrient.Unit}/день)"
+          : nutrient.DailyNorm is decimal norm
+            ? $" (нет данных · норма {norm.ToString("0.##", CultureInfo.CurrentCulture)} {nutrient.Unit}/день)"
+            : " (норма не задана)")));
   }
 
   var keyboard = BuildDiaryKeyboard(userId, report.Products);
-  await SendLongMessageAsync(chatId, string.Join('\n', lines), keyboard);
+  var diaryMessage = await SendLongMessageAsync(chatId, string.Join('\n', lines), keyboard, editMessageId);
+  stateService.SetDiaryMessage(userId, chatId, diaryMessage.MessageId, diaryMessage.Text);
 }
 
 InlineKeyboardMarkup BuildDiaryKeyboard(long userId, IReadOnlyList<MealProduct> products)
@@ -481,27 +619,89 @@ InlineKeyboardMarkup BuildDiaryKeyboard(long userId, IReadOnlyList<MealProduct> 
     },
     new[]
     {
-      InlineKeyboardButton.WithCallbackData("Добавить продукт", "diary:add"),
+      InlineKeyboardButton.WithSwitchInlineQueryCurrentChat("Добавить продукт", ""),
       InlineKeyboardButton.WithCallbackData(detailLabel, detailAction)
     }
   };
 
-  foreach (var product in products.Take(45))
-  {
-    rows.Add(new[]
-    {
-      InlineKeyboardButton.WithCallbackData($"Изменить {product.EntryId}", $"entry:edit:{product.EntryId}"),
-      InlineKeyboardButton.WithCallbackData($"Удалить {product.EntryId}", $"entry:delete:{product.EntryId}")
-    });
-  }
-
-  if (products.Count > 45)
-    rows.Add(new[] { InlineKeyboardButton.WithCallbackData("Обновить дневник", "diary:refresh") });
+  if (products.Count > 0)
+    rows.Add(new[] { InlineKeyboardButton.WithCallbackData("Изменить / удалить", "entry:manage") });
 
   return new InlineKeyboardMarkup(rows);
 }
 
-async Task SendLongMessageAsync(long chatId, string text, InlineKeyboardMarkup keyboard)
+InlineKeyboardMarkup BuildMealSelectionKeyboard(DailyReport report)
+{
+  var rows = report.Meals
+    .Where(meal => meal.Products.Count > 0)
+    .Select(meal => new[]
+    {
+      InlineKeyboardButton.WithCallbackData(meal.DisplayName, $"entry:meal:{meal.MealType}")
+    })
+    .ToList();
+  rows.Add(new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") });
+  return new InlineKeyboardMarkup(rows);
+}
+
+static InlineKeyboardMarkup BuildEntrySelectionKeyboard(IReadOnlyList<MealProduct> products)
+{
+  var rows = products
+    .Take(45)
+    .Select(product => new[]
+    {
+      InlineKeyboardButton.WithCallbackData(
+        $"{product.Name} · {product.AmountGrams:0.##} г",
+        $"entry:choose:{product.EntryId}")
+    })
+    .ToList();
+  rows.Add(new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") });
+  return new InlineKeyboardMarkup(rows);
+}
+
+static InlineKeyboardMarkup BuildEntryActionsKeyboard(long entryId) => new(new[]
+{
+  new[]
+  {
+    InlineKeyboardButton.WithCallbackData("Изменить", $"entry:edit:{entryId}"),
+    InlineKeyboardButton.WithCallbackData("Удалить", $"entry:delete:{entryId}")
+  },
+  new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+});
+
+async Task EditDiaryActionMessageAsync(
+  Message message,
+  string text,
+  InlineKeyboardMarkup keyboard)
+{
+  await bot.EditMessageText(message.Chat.Id, message.MessageId, text, replyMarkup: keyboard);
+}
+
+async Task RestoreDiaryMessageAsync(long userId, Message? fallbackMessage = null)
+{
+  stateService.SetState(userId, UserState.None);
+  var savedDiary = stateService.GetDiaryMessage(userId);
+  if (savedDiary is null)
+  {
+    if (fallbackMessage is null)
+      return;
+
+    await SendDiaryAsync(fallbackMessage.Chat.Id, userId, fallbackMessage.MessageId);
+    return;
+  }
+
+  var report = await diaryService.GetDailyReportAsync(userId, stateService.GetDiaryDate(userId));
+  await bot.EditMessageText(
+    savedDiary.Value.ChatId,
+    savedDiary.Value.MessageId,
+    savedDiary.Value.Text,
+    replyMarkup: BuildDiaryKeyboard(userId, report.Products));
+}
+
+async Task<(int MessageId, string Text)> SendLongMessageAsync(
+  long chatId,
+  string text,
+  InlineKeyboardMarkup keyboard,
+  int? editMessageId = null)
 {
   const int maxLength = 3800;
   var lines = text.Split('\n');
@@ -521,10 +721,21 @@ async Task SendLongMessageAsync(long chatId, string text, InlineKeyboardMarkup k
   if (current.Length > 0)
     chunks.Add(current);
 
+  if (chunks.Count == 0)
+    chunks.Add("Дневник пуст.");
+
   for (int i = 0; i < chunks.Count - 1; i++)
     await bot.SendMessage(chatId, chunks[i]);
 
-  await bot.SendMessage(chatId, chunks.Count == 0 ? "Дневник пуст." : chunks[^1], replyMarkup: keyboard);
+  string finalText = chunks[^1];
+  if (editMessageId is int messageId)
+  {
+    await bot.EditMessageText(chatId, messageId, finalText, replyMarkup: keyboard);
+    return (messageId, finalText);
+  }
+
+  var sent = await bot.SendMessage(chatId, finalText, replyMarkup: keyboard);
+  return (sent.MessageId, finalText);
 }
 
 static string FormatTotal(
@@ -538,6 +749,15 @@ static string FormatTotal(
     return "нет данных";
   bool incomplete = products.Any(product => selector(product) is null);
   return value.Value.ToString("0.#", CultureInfo.CurrentCulture) + (incomplete ? "*" : "");
+}
+
+static string FormatTargetProgress(decimal? consumed, decimal target)
+{
+  if (!consumed.HasValue)
+    return $"нет данных / {target:0}";
+
+  decimal percentage = consumed.Value / target * 100m;
+  return $"{consumed.Value:0.#} / {target:0} ({percentage:0}%)";
 }
 
 static ReplyKeyboardMarkup MealReplyKeyboard() => new(new[]
@@ -563,6 +783,26 @@ static ReplyKeyboardMarkup GenderReplyKeyboard() => new(new[]
   OneTimeKeyboard = true
 };
 
+static InlineKeyboardMarkup ActivityKeyboard() => new(new[]
+{
+  new[] { InlineKeyboardButton.WithCallbackData("Сидячий образ жизни", "activity:sedentary") },
+  new[] { InlineKeyboardButton.WithCallbackData("Низкая активность", "activity:light") },
+  new[] { InlineKeyboardButton.WithCallbackData("Активный образ жизни", "activity:moderate") },
+  new[] { InlineKeyboardButton.WithCallbackData("Очень высокая активность", "activity:high") }
+});
+
+static InlineKeyboardMarkup WeightGoalKeyboard(int? age) => age.HasValue && age.Value <= 18
+  ? new InlineKeyboardMarkup(new[]
+  {
+    new[] { InlineKeyboardButton.WithCallbackData("Поддержание роста и развития", "goal:maintain") }
+  })
+  : new InlineKeyboardMarkup(new[]
+  {
+    new[] { InlineKeyboardButton.WithCallbackData("Поддержание веса", "goal:maintain") },
+    new[] { InlineKeyboardButton.WithCallbackData("Снижение веса", "goal:lose") },
+    new[] { InlineKeyboardButton.WithCallbackData("Набор веса", "goal:gain") }
+  });
+
 static string? ParseGender(string text) => text switch
 {
   "Мужской" => "male",
@@ -586,6 +826,23 @@ static string GenderName(string? gender) => gender switch
   "male" => "мужской",
   "female" => "женский",
   _ => "не указан"
+};
+
+static string ActivityName(string? activityLevel) => activityLevel switch
+{
+  "sedentary" => "сидячий образ жизни",
+  "light" => "низкая",
+  "moderate" => "активный образ жизни",
+  "high" => "очень высокая",
+  _ => "не указана"
+};
+
+static string WeightGoalName(string? weightGoal) => weightGoal switch
+{
+  "maintain" => "поддержание",
+  "lose" => "снижение веса",
+  "gain" => "набор веса",
+  _ => "не указана"
 };
 
 static bool TryParseDecimal(string text, out decimal value) =>
@@ -647,7 +904,7 @@ async Task HandleUpdateAsync(Update update)
     stateService.SetSelectedProduct(userId, productId);
     stateService.SetState(userId, UserState.WaitingForProductAmount);
     await bot.SendMessage(userId,
-      $"Вы выбрали «{product.Name}». Введите количество в граммах или нажмите «Отменить».",
+      $"Вы выбрали «{product.Name}». Введите количество в граммах.",
       replyMarkup: cancelKeyboard);
     return;
   }
@@ -655,10 +912,151 @@ async Task HandleUpdateAsync(Update update)
   if (query.Message is null)
     return;
 
+  if (data == "entry:manage")
+  {
+    stateService.SetState(userId, UserState.None);
+    stateService.SetDiaryMessage(userId, chatId, query.Message.MessageId, query.Message.Text ?? "Дневник");
+    var report = await diaryService.GetDailyReportAsync(userId, stateService.GetDiaryDate(userId));
+    await EditDiaryActionMessageAsync(
+      query.Message,
+      "Выберите приём пищи:",
+      BuildMealSelectionKeyboard(report));
+    return;
+  }
+
+  if (data == "entry:cancel")
+  {
+    await RestoreDiaryMessageAsync(userId, query.Message);
+    return;
+  }
+
+  if (data.StartsWith("entry:meal:", StringComparison.Ordinal))
+  {
+    string mealType = data["entry:meal:".Length..];
+    var report = await diaryService.GetDailyReportAsync(userId, stateService.GetDiaryDate(userId));
+    var meal = report.Meals.FirstOrDefault(candidate => candidate.MealType == mealType);
+    if (meal is null)
+      return;
+
+    await EditDiaryActionMessageAsync(
+      query.Message,
+      $"Выберите продукт — {meal.DisplayName}:",
+      BuildEntrySelectionKeyboard(meal.Products));
+    return;
+  }
+
+  if (data.StartsWith("entry:choose:", StringComparison.Ordinal) &&
+      long.TryParse(data["entry:choose:".Length..], out long chosenEntryId))
+  {
+    var report = await diaryService.GetDailyReportAsync(userId, stateService.GetDiaryDate(userId));
+    var selectedEntry = report.Products.FirstOrDefault(product => product.EntryId == chosenEntryId);
+    if (selectedEntry is null)
+      return;
+
+    stateService.SetSelectedEntry(userId, chosenEntryId);
+    await EditDiaryActionMessageAsync(
+      query.Message,
+      $"Выбрано: {selectedEntry.Name} · {selectedEntry.AmountGrams:0.##} г",
+      BuildEntryActionsKeyboard(chosenEntryId));
+    return;
+  }
+
+  if (data.StartsWith("entry:edit:", StringComparison.Ordinal) &&
+      long.TryParse(data["entry:edit:".Length..], out long editEntryId))
+  {
+    stateService.SetSelectedEntry(userId, editEntryId);
+    stateService.SetDiaryMessage(userId, chatId, query.Message.MessageId,
+      stateService.GetDiaryMessage(userId)?.Text ?? query.Message.Text ?? "Дневник");
+    stateService.SetState(userId, UserState.WaitingForDiaryEntryAmount);
+    await EditDiaryActionMessageAsync(
+      query.Message,
+      "Введите новое количество в граммах:",
+      new InlineKeyboardMarkup(new[]
+      {
+        new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+      }));
+    return;
+  }
+
+  if (data.StartsWith("entry:delete:", StringComparison.Ordinal) &&
+      long.TryParse(data["entry:delete:".Length..], out long deleteEntryId))
+  {
+    bool deleted = await diaryService.DeleteEntryAsync(userId, deleteEntryId);
+    stateService.SetState(userId, UserState.None);
+    if (deleted)
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
+    else
+      await EditDiaryActionMessageAsync(
+        query.Message,
+        "Запись не найдена или уже удалена.",
+        new InlineKeyboardMarkup(new[]
+        {
+          new[] { InlineKeyboardButton.WithCallbackData("Отменить", "entry:cancel") }
+        }));
+    return;
+  }
+
   if (data == "profile:edit")
   {
     stateService.SetState(userId, UserState.None);
     await SendProfileEditMenuAsync(chatId);
+    return;
+  }
+
+  if (data.StartsWith("activity:", StringComparison.Ordinal))
+  {
+    string activityLevel = data["activity:".Length..];
+    if (activityLevel is not ("sedentary" or "light" or "moderate" or "high"))
+      return;
+
+    if (stateService.GetState(userId) == UserState.WaitingForAddData)
+    {
+      addDataService.AddActivityLevel(userId, activityLevel);
+      await ContinueProfileSetupAsync(chatId, userId);
+      return;
+    }
+
+    var user = await userService.GetUserAsync(userId);
+    await userService.SaveProfileAsync(new User(
+      user.Id, user.Height, user.Weight, user.BirthDate, user.Gender, activityLevel, user.WeightGoal));
+    await bot.SendMessage(chatId, "Уровень активности обновлён.", replyMarkup: mainMenu);
+    await SendProfileAsync(chatId, userId);
+    return;
+  }
+
+  if (data.StartsWith("goal:", StringComparison.Ordinal))
+  {
+    string weightGoal = data["goal:".Length..];
+    if (weightGoal is not ("maintain" or "lose" or "gain"))
+      return;
+
+    if (stateService.GetState(userId) == UserState.WaitingForAddData)
+    {
+      var profileData = addDataService.GetDataUser(userId);
+      int? age = new User(
+        userId, profileData.Height, profileData.Weight, profileData.BirthDate, profileData.Gender).Age;
+      if (age <= 18 && weightGoal != "maintain")
+      {
+        await bot.SendMessage(chatId, "Для пользователей до 19 лет доступен только ориентир поддержания роста и развития.");
+        return;
+      }
+
+      addDataService.AddWeightGoal(userId, weightGoal);
+      await ContinueProfileSetupAsync(chatId, userId);
+      return;
+    }
+
+    var user = await userService.GetUserAsync(userId);
+    if (user.Age <= 18 && weightGoal != "maintain")
+    {
+      await bot.SendMessage(chatId, "Для пользователей до 19 лет доступен только ориентир поддержания роста и развития.");
+      return;
+    }
+
+    await userService.SaveProfileAsync(new User(
+      user.Id, user.Height, user.Weight, user.BirthDate, user.Gender, user.ActivityLevel, weightGoal));
+    await bot.SendMessage(chatId, "Цель обновлена.", replyMarkup: mainMenu);
+    await SendProfileAsync(chatId, userId);
     return;
   }
 
@@ -668,6 +1066,7 @@ async Task HandleUpdateAsync(Update update)
     {
       "gender:male" => "male",
       "gender:female" => "female",
+      "gender:unspecified" => null,
       _ => null
     };
 
@@ -679,7 +1078,8 @@ async Task HandleUpdateAsync(Update update)
     }
 
     var user = await userService.GetUserAsync(userId);
-    await userService.SaveProfileAsync(new User(user.Id, user.Height, user.Weight, user.BirthDate, gender));
+    await userService.SaveProfileAsync(new User(
+      user.Id, user.Height, user.Weight, user.BirthDate, gender, user.ActivityLevel, user.WeightGoal));
     stateService.SetState(userId, UserState.None);
     await bot.SendMessage(chatId, "Пол обновлён.", replyMarkup: mainMenu);
     return;
@@ -700,6 +1100,20 @@ async Task HandleUpdateAsync(Update update)
     {
       stateService.SetState(userId, UserState.WaitingForGender);
       await bot.SendMessage(chatId, "Выберите пол или «Не указывать».", replyMarkup: GenderReplyKeyboard());
+      return;
+    }
+
+    if (field == "activity")
+    {
+      await bot.SendMessage(chatId, "Выберите уровень физической активности:", replyMarkup: ActivityKeyboard());
+      return;
+    }
+
+    if (field == "goal")
+    {
+      var user = await userService.GetUserAsync(userId);
+      await bot.SendMessage(chatId, "Выберите цель для расчёта нормы:",
+        replyMarkup: WeightGoalKeyboard(user.Age));
       return;
     }
 
@@ -753,11 +1167,11 @@ async Task HandleUpdateAsync(Update update)
       break;
     case "diary:previous":
       stateService.SetDiaryDate(userId, stateService.GetDiaryDate(userId).AddDays(-1));
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     case "diary:next":
       stateService.SetDiaryDate(userId, stateService.GetDiaryDate(userId).AddDays(1));
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     case "diary:date":
       stateService.SetState(userId, UserState.WaitingForDiaryDate);
@@ -766,31 +1180,16 @@ async Task HandleUpdateAsync(Update update)
       break;
     case "diary:detail":
       stateService.SetShowMicronutrients(userId, true);
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     case "diary:overview":
       stateService.SetShowMicronutrients(userId, false);
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     case "diary:refresh":
-      await SendDiaryAsync(chatId, userId);
+      await SendDiaryAsync(chatId, userId, query.Message.MessageId);
       break;
     default:
-      if (data.StartsWith("entry:edit:", StringComparison.Ordinal) &&
-          long.TryParse(data["entry:edit:".Length..], out long entryId))
-      {
-        stateService.SetSelectedEntry(userId, entryId);
-        stateService.SetState(userId, UserState.WaitingForDiaryEntryAmount);
-        await bot.SendMessage(chatId, "Введите новое количество в граммах или нажмите «Отменить».",
-          replyMarkup: cancelKeyboard);
-      }
-      else if (data.StartsWith("entry:delete:", StringComparison.Ordinal) &&
-               long.TryParse(data["entry:delete:".Length..], out entryId))
-      {
-        bool deleted = await diaryService.DeleteEntryAsync(userId, entryId);
-        await bot.SendMessage(chatId, deleted ? "Запись удалена." : "Запись не найдена или уже удалена.");
-        await SendDiaryAsync(chatId, userId);
-      }
       break;
   }
 }
@@ -802,6 +1201,7 @@ async Task SendProfileEditMenuAsync(long chatId)
     {
       new[] { InlineKeyboardButton.WithCallbackData("Рост", "profile:height"), InlineKeyboardButton.WithCallbackData("Вес", "profile:weight") },
       new[] { InlineKeyboardButton.WithCallbackData("Дата рождения", "profile:birthdate"), InlineKeyboardButton.WithCallbackData("Пол", "profile:gender") },
+      new[] { InlineKeyboardButton.WithCallbackData("Активность", "profile:activity"), InlineKeyboardButton.WithCallbackData("Цель", "profile:goal") },
       new[] { InlineKeyboardButton.WithCallbackData("Заполнить пропущенные", "profile:complete") }
     }));
 }
